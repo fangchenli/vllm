@@ -1,4 +1,4 @@
-include("${CMAKE_CURRENT_LIST_DIR}/cuda_archs.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/cuda.cmake")
 
 #
 # Attempt to find the python package that uses the same python executable as
@@ -208,243 +208,6 @@ print(candidates[0] if candidates else '')
   set(${TORCH_GOMP_SHIM_DIR} "${_shim}" PARENT_SCOPE)
 endfunction()
 
-# Macro for converting a `gencode` version number to a cmake version number.
-# Preserves architecture-specific suffixes (a/f) needed for correct
-# __CUDA_ARCH_FAMILY_SPECIFIC__ definition. E.g. "121a" -> "12.1a".
-macro(string_to_ver OUT_VER IN_STR)
-  string(REGEX REPLACE "\([0-9]+\)\([0-9][af]?\)" "\\1.\\2" ${OUT_VER} ${IN_STR})
-endmacro()
-
-#
-# Clear all `-gencode` flags from `CMAKE_CUDA_FLAGS` and store them in
-# `CUDA_ARCH_FLAGS`.
-#
-# Example:
-#   CMAKE_CUDA_FLAGS="-Wall -gencode arch=compute_70,code=sm_70 -gencode arch=compute_75,code=sm_75"
-#   clear_cuda_gencode_flags(CUDA_ARCH_FLAGS)
-#   CUDA_ARCH_FLAGS="-gencode arch=compute_70,code=sm_70;-gencode arch=compute_75,code=sm_75"
-#   CMAKE_CUDA_FLAGS="-Wall"
-#
-macro(clear_cuda_gencode_flags CUDA_ARCH_FLAGS)
-    # Extract all `-gencode` flags from `CMAKE_CUDA_FLAGS`
-    string(REGEX MATCHALL "-gencode arch=[^ ]+" CUDA_ARCH_FLAGS
-      ${CMAKE_CUDA_FLAGS})
-
-    # Remove all `-gencode` flags from `CMAKE_CUDA_FLAGS` since they will be modified
-    # and passed back via the `CUDA_ARCHITECTURES` property.
-    string(REGEX REPLACE "-gencode arch=[^ ]+ *" "" CMAKE_CUDA_FLAGS
-      ${CMAKE_CUDA_FLAGS})
-endmacro()
-
-#
-# Warn when a caller requested PTX code generation through global CUDA arch
-# flags. vLLM removes those flags and reapplies per-source gencode flags, so the
-# user's global PTX request will not be preserved.
-#
-function(warn_if_ptx_arch_requested CUDA_ARCH_FLAGS)
-  foreach(_ARCH_FLAG ${CUDA_ARCH_FLAGS})
-    if(_ARCH_FLAG MATCHES "code=.*compute_[0-9]+[af]?")
-      message(WARNING
-        "PTX code generation requested in CUDA architecture flags "
-        "(${_ARCH_FLAG}), but vLLM does not preserve global PTX requests "
-        "when normalizing per-source CUDA architectures. Remove '+PTX' from "
-        "TORCH_CUDA_ARCH_LIST or rely on vLLM's built-in per-kernel PTX "
-        "selection.")
-      return()
-    endif()
-  endforeach()
-endfunction()
-
-
-#
-# Extract unique CUDA architectures from a list of compute capabilities codes in 
-# the form `<major><minor>[<letter>]`, convert them to the form sort 
-# `<major>.<minor>`, dedupes them and then sorts them in ascending order and 
-# stores them in `OUT_ARCHES`.
-#
-# Prefer `code=sm_*`; fall back to `arch=compute_*` for PTX-only flags.
-# This handles mismatches such as `arch=compute_20,code=sm_121`.
-function(extract_unique_cuda_archs_ascending OUT_ARCHES CUDA_ARCH_FLAGS)
-  set(_CUDA_ARCHES)
-  foreach(_ARCH ${CUDA_ARCH_FLAGS})
-    string(REGEX MATCH "code=sm_\([0-9]+[af]?\)" _COMPUTE ${_ARCH})
-    if (NOT _COMPUTE)
-      string(REGEX MATCH "arch=compute_\([0-9]+[af]?\)" _COMPUTE ${_ARCH})
-    endif()
-    if (_COMPUTE)
-      set(_COMPUTE ${CMAKE_MATCH_1})
-    endif()
-
-    string_to_ver(_COMPUTE_VER ${_COMPUTE})
-    list(APPEND _CUDA_ARCHES ${_COMPUTE_VER})
-  endforeach()
-
-  list(REMOVE_DUPLICATES _CUDA_ARCHES)
-  list(SORT _CUDA_ARCHES COMPARE NATURAL ORDER ASCENDING)
-  set(${OUT_ARCHES} ${_CUDA_ARCHES} PARENT_SCOPE)
-endfunction()
-
-#
-# For a specific file set the `-gencode` flag in compile options conditionally 
-# for the CUDA language. 
-#
-# Example:
-#   set_gencode_flag_for_srcs(
-#     SRCS "foo.cu"
-#     ARCH "compute_75"
-#     CODE "sm_75")
-#   adds: "-gencode arch=compute_75,code=sm_75" to the compile options for 
-#    `foo.cu` (only for the CUDA language).
-#
-macro(set_gencode_flag_for_srcs)
-  set(options)
-  set(oneValueArgs ARCH CODE)
-  set(multiValueArgs SRCS)
-  cmake_parse_arguments(arg "${options}" "${oneValueArgs}"
-                        "${multiValueArgs}" ${ARGN} )
-  set(_FLAG -gencode arch=${arg_ARCH},code=${arg_CODE})
-  set_property(
-    SOURCE ${arg_SRCS}
-    APPEND PROPERTY
-    COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:${_FLAG}>"
-  )
-
-  message(DEBUG "Setting gencode flag for ${arg_SRCS}: ${_FLAG}")
-endmacro(set_gencode_flag_for_srcs)
-
-# Emit SASS for each target and PTX only for entries marked +PTX.
-function(set_gencode_flags_for_srcs)
-  cmake_parse_arguments(gen "" "" "SRCS;CUDA_ARCHS" ${ARGN})
-  foreach(_arch IN LISTS gen_CUDA_ARCHS)
-    _vllm_cuda_arch_parse("${_arch}" _version _suffix _ptx)
-    string(REPLACE "." "" _sm "${_version}${_suffix}")
-    set_gencode_flag_for_srcs(
-      SRCS ${gen_SRCS}
-      ARCH "compute_${_sm}"
-      CODE "sm_${_sm}")
-    if(_ptx)
-      set_gencode_flag_for_srcs(
-        SRCS ${gen_SRCS}
-        ARCH "compute_${_sm}"
-        CODE "compute_${_sm}")
-    endif()
-  endforeach()
-endfunction()
-
-#
-# Add CUDA sources to an extension when the compiler and target architectures
-# support them. See cuda_archs.cmake for selection rules and examples.
-#
-# optional_cuda_sources(<name>
-#   ARCHS <archs>|ALL              - versioned targets or all build targets
-#   [PREFER_ARCHS <archs>]         - replace matching targets with these variants
-#   [EXTRA_ARCHS <archs>]          - add specializations within selected families
-#   SRCS <src>...                  - built for the selected archs
-#   [EXT <prefix>]                 - extension to add to (default
-#                                    VLLM_STABLE_EXT): SRCS go to <prefix>_SRC,
-#                                    DEFINES to <prefix>_DEFINES
-#   [DEFINES <def>...]             - extension compile definitions
-#   [COMPILE_OPTIONS <opt>...]     - extra CUDA compile options for SRCS
-#   [INCLUDE_DIRECTORIES <dir>...] - extra include directories for SRCS
-# )
-#
-function(optional_cuda_sources NAME)
-  cmake_parse_arguments(ocs "" "EXT"
-    "ARCHS;PREFER_ARCHS;EXTRA_ARCHS;SRCS;DEFINES;COMPILE_OPTIONS;INCLUDE_DIRECTORIES"
-    ${ARGN})
-  if(NOT ocs_ARCHS)
-    message(FATAL_ERROR "${NAME} requires ARCHS <targets> or ARCHS ALL")
-  endif()
-  if("ALL" IN_LIST ocs_ARCHS AND NOT ocs_ARCHS STREQUAL "ALL")
-    message(FATAL_ERROR "${NAME} cannot combine ARCHS ALL with explicit targets")
-  endif()
-  if(NOT ocs_EXT)
-    set(ocs_EXT VLLM_STABLE_EXT)
-  endif()
-  cuda_archs_for_sources(_archs "${CUDA_ARCHS}" "${ocs_ARCHS}"
-    "${ocs_PREFER_ARCHS}" "${ocs_EXTRA_ARCHS}")
-  if(NOT _archs)
-    message(STATUS "Not building ${NAME}: no supported archs for CUDA "
-                   "${CMAKE_CUDA_COMPILER_VERSION} in ${CUDA_ARCHS}")
-    return()
-  endif()
-  set_gencode_flags_for_srcs(SRCS "${ocs_SRCS}" CUDA_ARCHS "${_archs}")
-  if(ocs_COMPILE_OPTIONS)
-    set_property(SOURCE ${ocs_SRCS} APPEND PROPERTY COMPILE_OPTIONS
-      "$<$<COMPILE_LANGUAGE:CUDA>:${ocs_COMPILE_OPTIONS}>")
-  endif()
-  if(ocs_INCLUDE_DIRECTORIES)
-    set_property(SOURCE ${ocs_SRCS} APPEND PROPERTY INCLUDE_DIRECTORIES
-      ${ocs_INCLUDE_DIRECTORIES})
-  endif()
-  set(${ocs_EXT}_SRC ${${ocs_EXT}_SRC} ${ocs_SRCS} PARENT_SCOPE)
-  set(${ocs_EXT}_DEFINES ${${ocs_EXT}_DEFINES} ${ocs_DEFINES} PARENT_SCOPE)
-  message(STATUS "Building ${NAME} for archs: ${_archs}")
-endfunction()
-
-#
-# Run a Python kernel generator at configure time, unless `STAMP` already holds
-# the key for `SCRIPT`, the extra `INPUTS` (files hashed) and `ARGS`, and every
-# `OUTPUTS` glob matches something. The stamp is kept next to the generated
-# sources so it is shared across build directories, and removed before
-# regenerating so an interrupted run is redone. Editing `SCRIPT` or `INPUTS`,
-# or another build directory regenerating (rewriting `STAMP`), reruns
-# configure. The output goes to <binary dir>/<name>_generation.log.
-#
-# generate_cuda_sources(<name> <script> STAMP <file> OUTPUTS <globs...>
-#                       [INPUTS <files...>] [ARGS <args...>]
-#                       [PYTHONPATH <dirs...>])
-#
-function(generate_cuda_sources NAME SCRIPT)
-  cmake_parse_arguments(gen "" "STAMP" "ARGS;PYTHONPATH;OUTPUTS;INPUTS" ${ARGN})
-  if(NOT gen_STAMP)
-    message(FATAL_ERROR "generate_cuda_sources(${NAME}): STAMP is required")
-  endif()
-  set(_inputs "${SCRIPT}" ${gen_INPUTS})
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    ${_inputs} "${gen_STAMP}")
-
-  set(_hashes "")
-  foreach(_input IN LISTS _inputs)
-    file(MD5 "${_input}" _hash)
-    string(APPEND _hashes "${_hash}")
-  endforeach()
-  string(MD5 _key "${_hashes}")
-  string(APPEND _key ";${gen_ARGS}")
-
-  set(_last_key "")
-  if(EXISTS "${gen_STAMP}")
-    file(READ "${gen_STAMP}" _last_key)
-  endif()
-  set(_outputs_found TRUE)
-  foreach(_glob IN LISTS gen_OUTPUTS)
-    file(GLOB _matches "${_glob}")
-    if(NOT _matches)
-      set(_outputs_found FALSE)
-    endif()
-  endforeach()
-  if("${_last_key}" STREQUAL "${_key}" AND _outputs_found)
-    message(STATUS "${NAME} generation inputs have not changed, skipping generation.")
-    return()
-  endif()
-
-  file(REMOVE "${gen_STAMP}")
-  set(_log "${CMAKE_CURRENT_BINARY_DIR}/${NAME}_generation.log")
-  list(APPEND gen_PYTHONPATH "$ENV{PYTHONPATH}")
-  list(JOIN gen_PYTHONPATH ":" _pythonpath)
-  execute_process(
-    COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${_pythonpath}"
-      ${Python_EXECUTABLE} "${SCRIPT}" ${gen_ARGS}
-    RESULT_VARIABLE _result
-    OUTPUT_FILE "${_log}"
-    ERROR_FILE "${_log}")
-  if(NOT _result EQUAL 0)
-    message(FATAL_ERROR "${NAME} generation failed (${_result}), see ${_log}")
-  endif()
-  file(WRITE "${gen_STAMP}" "${_key}")
-  message(STATUS "${NAME} generation completed successfully.")
-endfunction()
-
 #
 # Override the GPU architectures detected by cmake/torch and filter them by
 # `GPU_SUPPORTED_ARCHES`. Sets the final set of architectures in
@@ -510,6 +273,7 @@ endmacro()
 # COMPILE_FLAGS <flags>      - Extra compiler flags passed to NVCC/hip.
 # INCLUDE_DIRECTORIES <dirs> - Extra include directories.
 # LIBRARIES <libraries>      - Extra link libraries.
+# NO_TORCH                   - Use the Python C API without PyTorch linkage.
 # WITH_SOABI                 - Generate library with python SOABI suffix name.
 # USE_SABI <version>         - Use python stable api <version>
 #
@@ -518,7 +282,7 @@ endmacro()
 function (define_extension_target MOD_NAME)
   cmake_parse_arguments(PARSE_ARGV 1
     ARG
-    "WITH_SOABI"
+    "WITH_SOABI;NO_TORCH"
     "DESTINATION;LANGUAGE;USE_SABI"
     "SOURCES;ARCHITECTURES;COMPILE_FLAGS;INCLUDE_DIRECTORIES;LIBRARIES")
 
@@ -564,17 +328,17 @@ function (define_extension_target MOD_NAME)
   target_compile_options(${MOD_NAME} PRIVATE
     $<$<COMPILE_LANGUAGE:${ARG_LANGUAGE}>:${ARG_COMPILE_FLAGS}>)
 
-  target_compile_definitions(${MOD_NAME} PRIVATE
-    "-DTORCH_EXTENSION_NAME=${MOD_NAME}")
-
-  target_link_libraries(${MOD_NAME} PRIVATE torch ${ARG_LIBRARIES})
-
-  # Don't use `TORCH_LIBRARIES` for CUDA since it pulls in a bunch of
-  # dependencies that are not necessary and may not be installed.
-  if (ARG_LANGUAGE STREQUAL "CUDA")
-    target_link_libraries(${MOD_NAME} PRIVATE torch CUDA::cudart CUDA::cuda_driver ${ARG_LIBRARIES})
-  else()
-    target_link_libraries(${MOD_NAME} PRIVATE torch ${TORCH_LIBRARIES} ${ARG_LIBRARIES})
+  if(NOT ARG_NO_TORCH)
+    target_compile_definitions(${MOD_NAME} PRIVATE TORCH_EXTENSION_NAME=${MOD_NAME})
+    if(ARG_LANGUAGE STREQUAL "CUDA")
+      # Avoid pulling in unrelated dependencies from TORCH_LIBRARIES.
+      target_link_libraries(${MOD_NAME} PRIVATE torch CUDA::cudart CUDA::cuda_driver)
+    else()
+      target_link_libraries(${MOD_NAME} PRIVATE ${TORCH_LIBRARIES})
+    endif()
+  endif()
+  if(ARG_LIBRARIES)
+    target_link_libraries(${MOD_NAME} PRIVATE ${ARG_LIBRARIES})
   endif()
 
   install(TARGETS ${MOD_NAME} LIBRARY DESTINATION ${ARG_DESTINATION} COMPONENT ${MOD_NAME})
